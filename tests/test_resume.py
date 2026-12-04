@@ -7,9 +7,12 @@ from pathlib import Path
 
 import pytest
 
+import compress_vid.encode as encode
 import compress_vid.pipeline as pipeline
 import compress_vid.resume as resume
+from compress_vid.encode import EncodeSettings
 from compress_vid.pipeline import Options, Status, compress_file
+from compress_vid.probe import MediaInfo, StreamInfo
 from compress_vid.quality import ClipScore, QualityScore
 from compress_vid.reporter import Stage
 from compress_vid.resume import (
@@ -39,6 +42,12 @@ def test_chunks_start_on_keyframes_and_cover_every_frame() -> None:
     # Seek lands just before the keyframe (3 s), never after it.
     assert chunks[1].seek is not None and 2.99 < chunks[1].seek < 3.0
     assert sum(c.seconds for c in chunks) == pytest.approx(10.0)
+
+
+def test_chunks_never_start_between_keyframes() -> None:
+    # 1.5 s target with keyframes every 1 s: each chunk must wait for the 2 s keyframe.
+    chunks = plan_chunks(_packets(144), 0.0, 6.0, chunk_seconds=1.5)
+    assert [c.frames for c in chunks] == [48, 48, 48]
 
 
 def test_chunk_seek_is_relative_to_container_start() -> None:
@@ -303,13 +312,120 @@ def test_fresh_option_starts_over(
     assert "chunk0000.tmp.mp4" in runs
 
 
+class DetailReporter(RecordingReporter):
+    """Also records ``(stage, completed, detail)`` for every progress update."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stage: Stage | None = None
+        self.updates: list[tuple[Stage | None, float, str]] = []
+
+    def start_stage(self, stage: Stage, total: float, detail: str = "") -> None:
+        super().start_stage(stage, total, detail)
+        self.stage = stage
+
+    def advance_stage(self, completed: float, detail: str = "") -> None:
+        super().advance_stage(completed, detail)
+        self.updates.append((self.stage, completed, detail))
+
+    def encode_updates(self) -> list[tuple[float, str]]:
+        return [(c, d) for s, c, d in self.updates if s is Stage.ENCODE]
+
+
 @requires_ffmpeg
-def test_chunk_frame_mismatch_falls_back_to_single_pass(
+def test_chunk_frame_mismatch_falls_back_to_a_clean_single_pass(
     keyframed_mp4: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(resume, "video_frames", lambda path: -1)  # every chunk looks wrong
     dst = tmp_path / "o.mp4"
+    real_count = resume.video_frames
+    # The first chunk is fine; the second comes out wrong, after one chunk already finished.
+    monkeypatch.setattr(
+        resume, "video_frames", lambda path: real_count(path) if "chunk0000" in path.name else -1
+    )
+    leftovers_at_fallback: list[list[str]] = []
+    real_encode_file = pipeline.encode_file
+
+    def single_pass(*args: object, **kwargs: object) -> None:
+        leftovers_at_fallback.append(sorted(p.name for p in resume_dir(dst).glob("chunk*")))
+        real_encode_file(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pipeline, "encode_file", single_pass)
     result = compress_file(keyframed_mp4, dst, CHUNKED)
+
     assert result.status is Status.COMPRESSED, result.reason
+    assert leftovers_at_fallback == [[]]  # fell back once, with no stale chunks left over
     assert verify(keyframed_mp4, dst).ok
     assert not resume_dir(dst).exists()
+
+
+@requires_ffmpeg
+def test_encode_progress_never_goes_backwards(keyframed_mp4: Path, tmp_path: Path) -> None:
+    reporter = DetailReporter()
+    assert compress_file(keyframed_mp4, tmp_path / "o.mp4", CHUNKED, reporter).status is (
+        Status.COMPRESSED
+    )
+    values = [c for c, _ in reporter.encode_updates()]
+    assert len({d.split(" · ")[0] for _, d in reporter.encode_updates() if "chunk" in d}) > 1
+    assert values == sorted(values) and values[-1] == 1.0
+
+
+@requires_ffmpeg
+def test_resumed_encode_starts_from_the_saved_fraction(keyframed_mp4: Path, tmp_path: Path) -> None:
+    dst = tmp_path / "o.mp4"
+    with pytest.raises(_Cancel):
+        compress_file(keyframed_mp4, dst, CHUNKED, InterruptingReporter("chunk 2/"))
+    reporter = DetailReporter()
+    assert compress_file(keyframed_mp4, dst, CHUNKED, reporter).status is Status.COMPRESSED
+    first_fraction, first_detail = reporter.encode_updates()[0]
+    assert first_detail.startswith("resuming: 1/")
+    assert 0.0 < first_fraction < 1.0
+
+
+@requires_ffmpeg
+def test_cancel_after_search_skips_the_search_on_resume(
+    keyframed_mp4: Path, tmp_path: Path
+) -> None:
+    opts = Options(
+        preset="ultrafast", target_vmaf=60.0, min_savings=0.0, sample_clips=1, chunk_seconds=2.0
+    )
+    dst = tmp_path / "o.mp4"
+    with pytest.raises(_Cancel):
+        compress_file(keyframed_mp4, dst, opts, InterruptingReporter("chunk 1/"))
+    reporter = RecordingReporter()
+    result = compress_file(keyframed_mp4, dst, opts, reporter)
+    assert result.status is Status.COMPRESSED, result.reason
+    assert Stage.SEARCH not in reporter.stages()  # the saved CRF was reused
+    assert result.crf is not None and result.vmaf is not None
+
+
+def test_chunk_progress_is_offset_by_the_chunks_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Progress inside chunk N starts where chunks 0..N-1 left off (no ffmpeg needed)."""
+
+    def fake_ffmpeg(cmd: list[str], duration: float, on_progress: object = None) -> None:
+        Path(cmd[-1]).write_bytes(b"x")  # the "encoded" chunk (or the joined output)
+        if callable(on_progress):
+            on_progress(0.5, "")
+            on_progress(1.0, "")
+
+    monkeypatch.setattr(resume, "run_ffmpeg", fake_ffmpeg)
+    monkeypatch.setattr(resume, "video_frames", lambda path: 10)
+    monkeypatch.setattr(encode, "find_tool", lambda name: name)  # no ffmpeg required
+    state = ResumeState.load(tmp_path / ".o.mp4.resume", {"v": 1})
+    state.chunks = [Chunk(0, None, 10, 1.0), Chunk(1, 0.9, 10, 2.0), Chunk(2, 2.9, 10, 3.0)]
+    video = StreamInfo(0, "video", "h264", pix_fmt="yuv420p")
+    info = MediaInfo(Path("in.mp4"), "mp4", 6.0, 1, None, (video,))
+    seen: list[float] = []
+
+    resume.encode_chunks(
+        Path("in.mp4"),
+        tmp_path / "o.mp4",
+        info,
+        EncodeSettings(),
+        state,
+        lambda f, d: seen.append(f),
+    )
+
+    # Chunks weigh 1/6, 2/6 and 3/6: halfway through chunk 2 is (1 + 1) / 6.
+    assert seen == pytest.approx([0.0, 1 / 12, 1 / 6, 2 / 6, 3 / 6, 4.5 / 6, 1.0, 1.0])
