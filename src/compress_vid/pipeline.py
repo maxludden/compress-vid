@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -17,6 +18,8 @@ from pathlib import Path
 from loguru import logger
 
 from compress_vid.encode import CRF_RANGES, EncodeSettings, encode_file
+from compress_vid.local import ensure_local, is_dataless
+from compress_vid.lock import compression_lock
 from compress_vid.plan import Action, make_plan
 from compress_vid.probe import probe
 from compress_vid.quality import (
@@ -35,6 +38,7 @@ from compress_vid.resume import (
     encode_chunks,
     fingerprint,
     plan_chunks,
+    prune_stale,
     read_video_packets,
     resume_dir,
 )
@@ -73,6 +77,9 @@ class Options:
         chunk_seconds: Length of the independently encoded chunks; a cancelled encode
             loses at most the chunk in progress.
         fresh: Discard saved progress from an earlier, interrupted run.
+        prune_root: Output tree owned by this tool; before each file, leftover ``.partial``
+            files and other episodes' saved progress under it are deleted so at most one
+            episode is ever half-done. ``None`` leaves everything else alone.
 
     """
 
@@ -90,6 +97,7 @@ class Options:
     dry_run: bool = False
     chunk_seconds: float = 120.0
     fresh: bool = False
+    prune_root: Path | None = None
 
     def resume_settings(self) -> dict[str, object]:
         """The options saved progress depends on (part of the resume fingerprint)."""
@@ -172,6 +180,9 @@ def compress_file(
         ``Status.FAILED`` rather than raised; ``KeyboardInterrupt`` and ``SystemExit``
         propagate after cleanup.
 
+    Raises:
+        AlreadyCompressingError: If another video is already being compressed.
+
     Saved progress is kept when the run is interrupted (``KeyboardInterrupt``,
     ``SystemExit``) or hits an unexpected error, so the next run resumes; once the
     file reaches a final verdict it is deleted.
@@ -179,6 +190,18 @@ def compress_file(
     """
     options = options or Options()
     reporter = reporter or NullReporter()
+    # Only one video is ever compressed at a time (a dry run touches nothing, so it may overlap).
+    with nullcontext() if options.dry_run else compression_lock():
+        if options.prune_root is not None and not options.dry_run:
+            for leftover in prune_stale(options.prune_root, keep=dst):
+                logger.info("removed leftover {}", leftover)
+        return _compress_file_locked(src, dst, options, reporter)
+
+
+def _compress_file_locked(
+    src: Path, dst: Path, options: Options, reporter: ProgressReporter
+) -> Result:
+    """Body of :func:`compress_file`, run while holding the compression lock."""
     size = src.stat().st_size
     reporter.start_file(src.name, size)
     partial = partial_path(dst)
@@ -199,6 +222,15 @@ def compress_file(
     return result
 
 
+def _ensure_downloaded(src: Path, reporter: ProgressReporter) -> None:
+    """Pull ``src`` fully onto the disk if it was evicted (shown as a stage only then)."""
+    if not is_dataless(src):
+        return
+    reporter.start_stage(Stage.DOWNLOAD, 1.0, "downloading from iCloud")
+    ensure_local(src, reporter.advance_stage)
+    reporter.finish_stage()
+
+
 def _compress(
     src: Path,
     dst: Path,
@@ -210,6 +242,10 @@ def _compress(
     """Implementation of :func:`compress_file`; may raise."""
     if dst.exists() and not options.replace:
         return Result(src, dst, Status.EXISTS, "output already exists", size)
+
+    if options.dry_run and is_dataless(src):
+        return Result(src, dst, Status.DRY_RUN, "would download from iCloud and compress", size)
+    _ensure_downloaded(src, reporter)
 
     reporter.start_stage(Stage.PROBE, 1)
     info = probe(src)
@@ -261,6 +297,7 @@ def _compress(
         state.crf, state.vmaf = found.crf, vmaf
         state.save()
 
+    _ensure_downloaded(src, reporter)  # the CRF search can take long enough for an eviction
     reporter.start_stage(Stage.ENCODE, 1.0)
     dst.parent.mkdir(parents=True, exist_ok=True)
     if len(info.video_streams) == 1:

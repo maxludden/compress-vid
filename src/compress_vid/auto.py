@@ -25,7 +25,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from types import FrameType
 from typing import Annotated, Any
@@ -33,9 +33,10 @@ from typing import Annotated, Any
 import typer
 from loguru import logger
 
+from compress_vid.lock import AlreadyCompressingError, compression_lock
 from compress_vid.pipeline import Options, Result, Status, compress_file
 from compress_vid.reporter import ProgressReporter, Stage
-from compress_vid.resume import is_resume_artifact
+from compress_vid.resume import is_resume_artifact, prune_stale
 
 APP_DIR = Path.home() / "Library" / "Application Support" / "compress-vid-auto"
 SOURCE_DIR = Path.home() / "Movies" / "TV" / "Media.localized" / "TV Shows" / "SAO Abridged"
@@ -43,6 +44,7 @@ DEST_DIR = Path.home() / "Movies" / "SAO Abridged (compressed)"
 
 #: Share of one file's progress bar owned by each stage (sums to 1).
 STAGE_WEIGHTS: dict[Stage, float] = {
+    Stage.DOWNLOAD: 0.0,  # rare (evicted iCloud file) and unpredictable, so it earns no share
     Stage.PROBE: 0.01,
     Stage.SEARCH: 0.30,
     Stage.ENCODE: 0.64,
@@ -411,44 +413,66 @@ def run_batch(
         SystemExit: When cancelled by SIGTERM (after cleanup).
 
     """
-    with run_lock(cfg.lock_path):
-        with suppress(OSError):
-            os.setpgrp()  # become a group leader so the panel can stop/continue us as a unit
-        old = signal.signal(signal.SIGTERM, _raise_exit)
-        episodes = list_episodes(cfg.source)
-        ledger = Ledger(cfg.ledger_path)
-        state = RunState(state="running", pgid=os.getpgrp(), total=len(episodes))
-        state.completed = ledger.done_count(episodes)
-        writer = StatusWriter(cfg.state_path, state)
-        write_atomic(cfg.last_start_path, str(time.time()))
-        writer.write()
-        if launch_ui:
-            _spawn_detached(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
-            if cfg.notifier.exists():
-                _spawn_detached([str(cfg.notifier), "--app-dir", str(cfg.app_dir)])
-        results: list[Result] = []
-        try:
-            for position, src in enumerate(episodes, start=1):
-                if ledger.is_done(src):
-                    continue
-                state.index, state.episode = position, episode_title(src)
-                reporter: ProgressReporter = writer
-                result = compress(src, destination(cfg, src), options, reporter)
-                results.append(result)
-                ledger.record(src, result.status.value, result.summary())
-                state.completed = ledger.done_count(episodes)
-                writer.write()
-            state.state, state.stage, state.detail, state.fraction = "complete", "", "", 1.0
-        except SystemExit, KeyboardInterrupt:
-            state.state, state.detail = "cancelled", ""
-            raise
-        except BaseException:
-            state.state = "failed"
-            raise
-        finally:
+    try:
+        # One batch at a time, and never alongside a manual `compress-vid` run: the
+        # compression lock is held for the whole batch so only one episode is in flight.
+        with run_lock(cfg.lock_path), compression_lock():
+            return _run_locked(cfg, options, compress, launch_ui)
+    except AlreadyCompressingError as exc:
+        raise AlreadyRunningError(str(exc)) from exc
+
+
+def _run_locked(
+    cfg: AutoConfig,
+    options: Options,
+    compress: Callable[..., Result],
+    launch_ui: bool,
+) -> list[Result]:
+    """Body of :func:`run_batch`, run while holding both locks."""
+    options = replace(options, prune_root=cfg.dest)
+    with suppress(OSError):
+        os.setpgrp()  # become a group leader so the panel can stop/continue us as a unit
+    old = signal.signal(signal.SIGTERM, _raise_exit)
+    episodes = list_episodes(cfg.source)
+    ledger = Ledger(cfg.ledger_path)
+    state = RunState(state="running", pgid=os.getpgrp(), total=len(episodes))
+    state.completed = ledger.done_count(episodes)
+    writer = StatusWriter(cfg.state_path, state)
+    write_atomic(cfg.last_start_path, str(time.time()))
+    writer.write()
+    if launch_ui:
+        _spawn_detached(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
+        if cfg.notifier.exists():
+            _spawn_detached([str(cfg.notifier), "--app-dir", str(cfg.app_dir)])
+    results: list[Result] = []
+    try:
+        for position, src in enumerate(episodes, start=1):
+            if ledger.is_done(src):
+                continue
+            state.index, state.episode = position, episode_title(src)
+            reporter: ProgressReporter = writer
+            result = compress(src, destination(cfg, src), options, reporter)
+            results.append(result)
+            ledger.record(src, result.status.value, result.summary())
+            state.completed = ledger.done_count(episodes)
             writer.write()
-            signal.signal(signal.SIGTERM, old)
-        return results
+        # Everything is done, so nothing may stay half-finished, except the last failed
+        # episode (each new episode already pruned the ones before it), which can resume.
+        failed = next((r for r in reversed(results) if r.status is Status.FAILED), None)
+        keep = destination(cfg, failed.source) if failed else None
+        for leftover in prune_stale(cfg.dest, keep=keep):
+            logger.info("removed leftover {}", leftover)
+        state.state, state.stage, state.detail, state.fraction = "complete", "", "", 1.0
+    except SystemExit, KeyboardInterrupt:
+        state.state, state.detail = "cancelled", ""
+        raise
+    except BaseException:
+        state.state = "failed"
+        raise
+    finally:
+        writer.write()
+        signal.signal(signal.SIGTERM, old)
+    return results
 
 
 # --------------------------------------------------------------------------- CLI

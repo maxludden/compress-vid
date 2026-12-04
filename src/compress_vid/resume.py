@@ -320,6 +320,45 @@ def discard(directory: Path) -> None:
     shutil.rmtree(directory, ignore_errors=True)
 
 
+def prune_stale(root: Path, keep: Path | None = None) -> list[Path]:
+    """Delete leftovers of unfinished compressions under ``root``, except one episode's.
+
+    Only one video may be in flight at a time, so any ``*.partial.*`` file and any resume
+    folder that does not belong to the output ``keep`` is debris from a run that was
+    killed or from a different episode. Call it only while holding the compression lock
+    and only on a folder this tool owns (it deletes without using the Trash).
+
+    Args:
+        root: Output tree to clean.
+        keep: Output whose saved progress is preserved so it can resume (if any).
+
+    Returns:
+        The files and folders that were removed.
+
+    """
+    if not root.is_dir():
+        return []
+    keep_dir = resume_dir(keep).resolve() if keep is not None else None
+    resume_dirs: list[Path] = []
+    partials: list[Path] = []
+    for path in root.rglob("*"):
+        if is_resume_artifact(path.relative_to(root)):
+            if path.is_dir() and path.name.endswith(RESUME_SUFFIX) and path.resolve() != keep_dir:
+                if path.parent.name.endswith(RESUME_SUFFIX):
+                    continue  # nested inside another resume folder; removed with it
+                resume_dirs.append(path)
+        elif path.is_file() and ".partial." in path.name:
+            partials.append(path)
+    removed: list[Path] = []
+    for directory in resume_dirs:
+        discard(directory)
+        removed.append(directory)
+    for partial in partials:
+        partial.unlink(missing_ok=True)
+        removed.append(partial)
+    return removed
+
+
 # --------------------------------------------------------------------------- encoding
 
 

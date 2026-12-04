@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from enum import StrEnum
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -13,6 +14,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
+from compress_vid.lock import AlreadyCompressingError, compression_lock
 from compress_vid.pipeline import Options, Result, Status, compress_file
 from compress_vid.plan import SUPPORTED_SUFFIXES
 from compress_vid.probe import ProbeError, ToolNotFoundError, probe
@@ -402,11 +404,16 @@ def compress(
 
     results: list[Result] = []
     try:
-        if progress:
-            with CompressionProgress(console) as ui:
-                results = _run(jobs, options, ui)
-        else:
-            results = _run(jobs, options, NullReporter())
+        # One video at a time, even across separate runs (a dry run encodes nothing).
+        with nullcontext() if dry_run else compression_lock():
+            if progress:
+                with CompressionProgress(console) as ui:
+                    results = _run(jobs, options, ui)
+            else:
+                results = _run(jobs, options, NullReporter())
+    except AlreadyCompressingError as exc:
+        err_console.print(f"[red]{exc}; wait for it to finish (or cancel it) and try again.[/]")
+        raise typer.Exit(EXIT_FAILED) from exc
     except ToolNotFoundError as exc:
         err_console.print(f"[red]{exc}[/]")
         raise typer.Exit(EXIT_TOOL_ERROR) from exc

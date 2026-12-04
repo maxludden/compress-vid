@@ -28,6 +28,7 @@ from compress_vid.auto import (
     run_lock,
     snoozed,
 )
+from compress_vid.lock import compression_lock
 from compress_vid.pipeline import Options, Result, Status
 from compress_vid.reporter import Stage
 
@@ -232,3 +233,96 @@ def test_cli_tick_gate_snooze_and_status(cfg: AutoConfig, monkeypatch: pytest.Mo
     assert not snoozed(cfg, time.time())
 
     assert "no state yet" in runner.invoke(auto.app, [*base, "status"]).output
+
+
+def test_run_batch_refuses_to_start_while_a_manual_compression_runs(cfg: AutoConfig) -> None:
+    """A compress-vid run holding the compression lock keeps the batch from starting."""
+    import threading
+
+    errors: list[BaseException] = []
+
+    def attempt() -> None:
+        try:
+            run_batch(cfg, Options(), compress=lambda *a, **k: None, launch_ui=False)  # type: ignore[arg-type,return-value]
+        except BaseException as exc:  # noqa: BLE001 - collected for the assertion
+            errors.append(exc)
+
+    with compression_lock():
+        thread = threading.Thread(target=attempt)
+        thread.start()
+        thread.join()
+    assert len(errors) == 1 and isinstance(errors[0], AlreadyRunningError)
+
+
+def test_run_batch_compresses_one_episode_at_a_time_under_the_lock(cfg: AutoConfig) -> None:
+    """Every episode is compressed while the batch holds the lock, strictly one by one."""
+    import threading
+
+    active = 0
+    peak = 0
+    refused: list[bool] = []
+
+    def probe_lock() -> bool:
+        """Whether another thread is refused the lock right now."""
+        out: list[bool] = []
+
+        def attempt() -> None:
+            try:
+                with compression_lock():
+                    out.append(False)
+            except Exception:  # noqa: BLE001
+                out.append(True)
+
+        t = threading.Thread(target=attempt)
+        t.start()
+        t.join()
+        return out[0]
+
+    def fake(src: Path, dst: Path, options: Options, reporter: Any) -> Result:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        refused.append(probe_lock())
+        active -= 1
+        return Result(src, dst, Status.COMPRESSED, "", 10, 3)
+
+    run_batch(cfg, Options(), compress=fake, launch_ui=False)
+    assert peak == 1
+    assert refused == [True, True, True]
+
+
+def test_run_batch_passes_prune_root_and_cleans_up_when_everything_is_done(
+    cfg: AutoConfig,
+) -> None:
+    """Episodes are told to prune the output tree; a finished batch leaves no debris."""
+    from compress_vid.resume import resume_dir
+
+    seen: list[Path | None] = []
+    debris = cfg.dest / "Season 1" / "01 Episode 1.mp4"
+    resume_dir(debris).mkdir(parents=True)
+    (resume_dir(debris) / "chunk0000.mp4").write_bytes(b"x")
+    (cfg.dest / "Season 1" / "x.partial.mp4").write_bytes(b"x")
+
+    def fake(src: Path, dst: Path, options: Options, reporter: Any) -> Result:
+        seen.append(options.prune_root)
+        return Result(src, dst, Status.COMPRESSED, "", 10, 3)
+
+    run_batch(cfg, Options(), compress=fake, launch_ui=False)
+    assert seen == [cfg.dest] * 3
+    assert not resume_dir(debris).exists()
+    assert not (cfg.dest / "Season 1" / "x.partial.mp4").exists()
+
+
+def test_run_batch_keeps_only_the_last_failed_episodes_progress(cfg: AutoConfig) -> None:
+    """A failed final episode keeps its saved progress for the retry; nothing else does."""
+    from compress_vid.resume import resume_dir
+
+    def fake(src: Path, dst: Path, options: Options, reporter: Any) -> Result:
+        resume_dir(dst).mkdir(parents=True, exist_ok=True)
+        (resume_dir(dst) / "chunk0000.mp4").write_bytes(b"x")
+        failed = src.name == "01 Episode 1.mp4"  # the last episode of the run
+        return Result(src, dst, Status.FAILED if failed else Status.COMPRESSED, "boom", 10, 0)
+
+    run_batch(cfg, Options(), compress=fake, launch_ui=False)
+    left = sorted(p.name for p in cfg.dest.rglob(".*.resume"))
+    assert left == [".01 Episode 1.mp4.resume"]

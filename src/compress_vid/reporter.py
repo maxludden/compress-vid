@@ -9,6 +9,7 @@ from typing import Protocol
 class Stage(StrEnum):
     """The stages of compressing one file; each is shown as a progress subtask."""
 
+    DOWNLOAD = "Download"  # only shown when the file had been evicted to iCloud
     PROBE = "Probe"
     SEARCH = "Find CRF"
     ENCODE = "Encode"
