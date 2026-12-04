@@ -64,6 +64,20 @@ Global flags: `compress-vid --version`, `compress-vid -v <command>` for debug lo
 Exit codes: `0` success, `1` a file failed or nothing to do, `2` bad usage or missing
 FFmpeg/ffprobe, `130` interrupted.
 
+### Safety rules
+
+* **Fully downloaded first.** If macOS has evicted a source file to iCloud (a "dataless" file),
+  it is read end to end — shown as a *Download* stage — before it is probed or encoded, and is
+  only used once macOS reports it as local. A file that cannot be downloaded fails (and is
+  retried later) instead of stalling ffmpeg. `--dry-run` never triggers a download.
+* **One video at a time.** Every run takes an exclusive lock (`~/Library/Caches/compress-vid/
+  compress.lock`), so a second `compress-vid` or `compress-vid-auto` run is refused (exit 1)
+  rather than encoding alongside the first. A cancel therefore leaves at most one unfinished
+  video.
+* **No leftover copies.** The idle-triggered batch deletes stray `*.partial.*` files and the
+  saved progress of any episode other than the one being resumed, and cleans everything once
+  the batch finishes. It only touches its own output folder.
+
 Progress is shown with gradient bars from
 [`rich-gradient`](https://github.com/maxludden/rich-gradient): an overall "Library" task, the
 current file, and a subtask per stage (probe, CRF search, encode, tags, verify).

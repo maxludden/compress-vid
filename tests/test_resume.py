@@ -429,3 +429,41 @@ def test_chunk_progress_is_offset_by_the_chunks_before_it(
 
     # Chunks weigh 1/6, 2/6 and 3/6: halfway through chunk 2 is (1 + 1) / 6.
     assert seen == pytest.approx([0.0, 1 / 12, 1 / 6, 2 / 6, 3 / 6, 4.5 / 6, 1.0, 1.0])
+
+
+def test_prune_stale_keeps_only_the_named_episodes_progress(tmp_path: Path) -> None:
+    """Partial files and other episodes' saved progress go; the kept episode's stays."""
+    from compress_vid.resume import prune_stale, resume_dir
+
+    season = tmp_path / "Season 1"
+    season.mkdir()
+    keep, other = season / "02 Episode 2.mp4", season / "01 Episode 1.mp4"
+    for dst in (keep, other):
+        folder = resume_dir(dst)
+        folder.mkdir()
+        (folder / "chunk0000.mp4").write_bytes(b"x")
+    (season / "03 Episode 3.partial.mp4").write_bytes(b"x")
+    done = season / "04 Episode 4.mp4"
+    done.write_bytes(b"finished compressed episode")
+
+    removed = prune_stale(tmp_path, keep=keep)
+
+    assert resume_dir(keep).exists() and (resume_dir(keep) / "chunk0000.mp4").exists()
+    assert not resume_dir(other).exists()
+    assert not (season / "03 Episode 3.partial.mp4").exists()
+    assert done.read_bytes() == b"finished compressed episode"  # real outputs are never touched
+    assert {p.name for p in removed} == {resume_dir(other).name, "03 Episode 3.partial.mp4"}
+
+
+def test_prune_stale_without_keep_removes_all_progress_and_tolerates_missing_root(
+    tmp_path: Path,
+) -> None:
+    """With nothing to keep every resume folder goes; a missing tree is not an error."""
+    from compress_vid.resume import prune_stale, resume_dir
+
+    dst = tmp_path / "e.mp4"
+    resume_dir(dst).mkdir()
+    (resume_dir(dst) / "chunk0000.mp4").write_bytes(b"x")
+    assert len(prune_stale(tmp_path)) == 1
+    assert not resume_dir(dst).exists()
+    assert prune_stale(tmp_path / "nope") == []

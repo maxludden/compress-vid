@@ -1,9 +1,10 @@
 """Tests for compress_vid.cli."""
 
 import shutil
+import threading
 from pathlib import Path
 
-from typer.testing import CliRunner
+from typer.testing import CliRunner, Result
 
 from compress_vid.cli import app, collect_jobs
 
@@ -151,3 +152,24 @@ def test_replace_asks_for_confirmation(tmp_path: Path) -> None:
     f.write_bytes(b"x")
     result = runner.invoke(app, ["compress", str(f), "--replace", "--no-progress"], input="n\n")
     assert result.exit_code == 1 and "Aborted" in result.output
+
+
+def test_compress_refuses_while_another_compression_runs(tmp_path: Path) -> None:
+    """A second `compress` run exits 1 with a clear message instead of encoding in parallel."""
+    from compress_vid.lock import compression_lock
+
+    src = tmp_path / "a.mp4"
+    src.write_bytes(b"x")
+    out = tmp_path / "o"
+    outcomes: list[Result] = []
+
+    def second_run() -> None:
+        outcomes.append(runner.invoke(app, ["compress", str(src), "-o", str(out), "--no-progress"]))
+
+    with compression_lock():  # stands in for the run that is already encoding
+        thread = threading.Thread(target=second_run)
+        thread.start()
+        thread.join()
+    assert outcomes[0].exit_code == 1
+    assert "already being compressed" in outcomes[0].output
+    assert not out.exists()
