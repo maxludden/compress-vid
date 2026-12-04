@@ -162,6 +162,7 @@ def measure_vmaf(ref: Path, dist: Path, pix_fmt: str, threads: int = 4) -> float
 
     Raises:
         QualityError: If ffmpeg fails or reports no score.
+
     """
     graph = (
         f"[0:v:0]setpts=PTS-STARTPTS,format={pix_fmt}[d];"
@@ -208,6 +209,7 @@ def extract_reference(src: Path, dst: Path, start: float, duration: float) -> No
 
     Raises:
         QualityError: If ffmpeg fails.
+
     """
     proc = subprocess.run(
         [

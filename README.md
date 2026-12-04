@@ -56,8 +56,13 @@ uv run compress-vid probe "Episode 1.mp4"
 uv run compress-vid verify "Episode 1.mp4" "compressed/Episode 1.mp4"
 ```
 
-Useful options: `--target-vmaf`, `--crf` (skip the search), `--preset` (default `slow`),
-`--codec hevc|av1`, `--min-savings`, `--sample-clips`, `--no-progress`.
+Useful options: `-t/--target-vmaf`, `--crf` (skip the search), `-p/--preset` (default `slow`
+for HEVC, `4` for AV1), `-c/--codec hevc|av1`, `--min-savings`, `--sample-clips`,
+`-n/--dry-run`, `--no-progress`. `--replace` asks for confirmation unless `-y/--yes` is given.
+Global flags: `compress-vid --version`, `compress-vid -v <command>` for debug logging.
+
+Exit codes: `0` success, `1` a file failed or nothing to do, `2` bad usage or missing
+FFmpeg/ffprobe, `130` interrupted.
 
 Progress is shown with gradient bars from
 [`rich-gradient`](https://github.com/maxludden/rich-gradient): an overall "Library" task, the

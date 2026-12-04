@@ -95,3 +95,57 @@ def test_dry_run_command(sample_mp4: Path, tmp_path: Path) -> None:
         app, ["compress", str(sample_mp4), "-o", str(out), "--dry-run", "--no-progress"]
     )
     assert result.exit_code == 0 and not out.exists()
+
+
+def test_version_flag() -> None:
+    result = runner.invoke(app, ["--version"])
+    assert result.exit_code == 0 and "compress-vid" in result.output
+
+
+def test_codec_is_validated_by_enum(tmp_path: Path) -> None:
+    f = tmp_path / "a.mp4"
+    f.write_bytes(b"x")
+    result = runner.invoke(app, ["compress", str(f), "--codec", "vp9"])
+    assert result.exit_code == 2
+
+
+def test_codec_is_case_insensitive(tmp_path: Path) -> None:
+    # An empty directory gets past option parsing and fails only for "no videos".
+    assert runner.invoke(app, ["compress", str(tmp_path), "-c", "AV1"]).exit_code == 1
+
+
+def test_range_checks_reject_bad_values(tmp_path: Path) -> None:
+    for args in (["--target-vmaf", "101"], ["--min-savings", "1.5"], ["--sample-clips", "0"]):
+        assert runner.invoke(app, ["compress", str(tmp_path), *args]).exit_code == 2
+
+
+def test_crf_limit_depends_on_codec(tmp_path: Path) -> None:
+    assert runner.invoke(app, ["compress", str(tmp_path), "--crf", "60"]).exit_code == 2
+    assert (
+        runner.invoke(app, ["compress", str(tmp_path), "-c", "av1", "--crf", "60"]).exit_code == 1
+    )
+
+
+def test_missing_path_is_rejected() -> None:
+    assert runner.invoke(app, ["compress", "/no/such/video.mp4"]).exit_code == 2
+
+
+def test_resolve_preset_defaults_and_validation() -> None:
+    import pytest
+    import typer
+
+    from compress_vid.cli import Codec, resolve_preset
+
+    assert resolve_preset(Codec.HEVC, None) == "slow"
+    assert resolve_preset(Codec.AV1, None) == "4"
+    assert resolve_preset(Codec.AV1, "8") == "8"
+    for codec, bad in ((Codec.HEVC, "8"), (Codec.AV1, "slow"), (Codec.AV1, "14")):
+        with pytest.raises(typer.BadParameter):
+            resolve_preset(codec, bad)
+
+
+def test_replace_asks_for_confirmation(tmp_path: Path) -> None:
+    f = tmp_path / "a.mp4"
+    f.write_bytes(b"x")
+    result = runner.invoke(app, ["compress", str(f), "--replace", "--no-progress"], input="n\n")
+    assert result.exit_code == 1 and "Aborted" in result.output
