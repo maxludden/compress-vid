@@ -1,17 +1,64 @@
 # Python-generated files
 __pycache__/
-*.py[oc]
+*.py[cod]
+*$py.class
 build/
 dist/
 wheels/
-*.egg-info
+*.egg-info/
+*.egg
+.eggs/
 
 # Virtual environments
-.venv
+.venv/
+venv/
+env/
 
-# compress-vid
-*.partial.*
-.vmaf-cache/
+# Tool caches
 .mypy_cache/
 .ruff_cache/
 .pytest_cache/
+.hypothesis/
+.cache/
+
+# Test and coverage output
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+
+# Logs
+*.log
+logs/
+
+# compress-vid working files and output
+*.partial.*
+*.orig
+.vmaf-cache/
+compressed/
+*(compressed)/
+
+# Swift notifier (automation/notifier)
+.build/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.swp
+*~
