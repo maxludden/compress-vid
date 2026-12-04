@@ -17,6 +17,7 @@ dependencies = [
 
 [project.scripts]
 compress-vid = "compress_vid.cli:app"
+compress-vid-auto = "compress_vid.auto:app"
 
 [build-system]
 requires = ["uv_build>=0.13.10,<0.14.0"]
