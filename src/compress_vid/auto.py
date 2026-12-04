@@ -9,7 +9,8 @@ order into a separate folder, never touching the originals, and writes progress 
 
 Pause and Cancel are driven by the panel with signals: ``SIGSTOP``/``SIGCONT`` to the
 runner's process group (the runner makes itself the group leader) and ``SIGTERM`` to
-cancel, which this module turns into a clean ``SystemExit`` so partial files are removed.
+cancel, which this module turns into a clean ``SystemExit``. Finished encode chunks and
+CRF-search results are kept, so the next batch resumes the cancelled episode.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from loguru import logger
 
 from compress_vid.pipeline import Options, Result, Status, compress_file
 from compress_vid.reporter import ProgressReporter, Stage
+from compress_vid.resume import is_resume_artifact
 
 APP_DIR = Path.home() / "Library" / "Application Support" / "compress-vid-auto"
 SOURCE_DIR = Path.home() / "Movies" / "TV" / "Media.localized" / "TV Shows" / "SAO Abridged"
@@ -48,8 +50,6 @@ STAGE_WEIGHTS: dict[Stage, float] = {
     Stage.VERIFY: 0.04,
 }
 _STAGE_ORDER = list(STAGE_WEIGHTS)
-#: A file that failed this many times is no longer retried automatically.
-MAX_ATTEMPTS = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,7 +173,11 @@ def decide(
 
 def list_episodes(source: Path) -> list[Path]:
     """All episodes under ``source`` in reverse order (last season, last episode first)."""
-    files = [p for p in source.rglob("*.mp4") if not p.name.startswith(".")]
+    files = [
+        p
+        for p in source.rglob("*.mp4")
+        if not p.name.startswith(".") and not is_resume_artifact(p.relative_to(source))
+    ]
     return sorted(files, key=lambda p: (p.parent.name, p.name), reverse=True)
 
 
@@ -222,16 +226,16 @@ class Ledger:
             self.entries = {}
 
     def is_done(self, src: Path) -> bool:
-        """Whether ``src`` needs no further work (finished, or failed too often)."""
+        """Whether ``src`` needs no further work.
+
+        Failed files are always retried: thanks to saved progress a retry resumes
+        where the previous attempt stopped instead of starting over.
+        """
         entry = self.entries.get(str(src))
-        if entry is None:
-            return False
-        return bool(
-            entry["status"] != Status.FAILED.value or entry.get("attempts", 0) >= MAX_ATTEMPTS
-        )
+        return entry is not None and entry["status"] != Status.FAILED.value
 
     def record(self, src: Path, status: str, detail: str) -> None:
-        """Record the outcome for ``src`` and save."""
+        """Record the outcome for ``src`` and save (``attempts`` counts failures in a row)."""
         previous = self.entries.get(str(src), {})
         attempts = previous.get("attempts", 0) + 1 if status == Status.FAILED.value else 0
         self.entries[str(src)] = {

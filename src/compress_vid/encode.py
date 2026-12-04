@@ -134,17 +134,7 @@ def build_command(
     if video is None:
         raise ValueError("no video stream to encode")
     mp4 = dst.suffix.lower() in MP4_SUFFIXES
-    cmd = [
-        find_tool("ffmpeg"),
-        "-hide_banner",
-        "-nostdin",
-        "-y",
-        "-v",
-        "error",
-        "-progress",
-        "pipe:1",
-        "-nostats",
-    ]
+    cmd = _ffmpeg_prefix()
     if clip is not None:
         cmd += ["-ss", f"{clip[0]:.3f}", "-t", f"{clip[1]:.3f}"]
     cmd += ["-i", str(src)]
@@ -163,6 +153,103 @@ def build_command(
             cmd += ["-c:t", "copy"]
         else:
             cmd += ["-movflags", "+faststart"]
+    cmd.append(str(dst))
+    return cmd
+
+
+def _ffmpeg_prefix() -> list[str]:
+    """Common leading ffmpeg arguments: quiet, overwrite, machine-readable progress."""
+    return [
+        find_tool("ffmpeg"),
+        "-hide_banner",
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+    ]
+
+
+def build_chunk_command(
+    src: Path,
+    dst: Path,
+    info: MediaInfo,
+    settings: EncodeSettings,
+    *,
+    seek: float | None,
+    frames: int | None,
+) -> list[str]:
+    """Build the command encoding one chunk of the primary video stream (video only).
+
+    Args:
+        src: Source file.
+        dst: Chunk file (``.mp4``: its timestamps survive concatenation exactly).
+        info: Probe result for ``src``.
+        settings: Video encoder settings.
+        seek: Input seek in seconds, landing just before the chunk's first keyframe.
+        frames: Exact number of frames to encode (``None`` = to the end).
+
+    Returns:
+        The argument list.
+
+    Raises:
+        ValueError: If ``info`` has no video stream.
+
+    """
+    video = info.primary_video
+    if video is None:
+        raise ValueError("no video stream to encode")
+    cmd = _ffmpeg_prefix()
+    if seek is not None:
+        # Input seeking decodes from the previous keyframe and drops every frame
+        # before the seek point, so the chunk starts exactly on its first frame.
+        cmd += ["-ss", f"{seek:.6f}"]
+    cmd += ["-i", str(src), "-map", f"0:{video.index}", "-an", "-sn", "-dn"]
+    if frames is not None:
+        cmd += ["-frames:v", str(frames)]
+    # mp4=False: the hvc1 tag and faststart only matter in the final file.
+    cmd += _video_args(video, settings, mp4=False)
+    cmd += ["-fps_mode", "passthrough", str(dst)]
+    return cmd
+
+
+def build_mux_command(
+    concat_list: Path, src: Path, dst: Path, info: MediaInfo, codec: str
+) -> list[str]:
+    """Build the command joining encoded chunks and copying every other stream from ``src``.
+
+    Nothing is re-encoded: the chunks are concatenated with the concat demuxer, and
+    audio, subtitles, attachments, chapters and metadata are stream-copied from the
+    source exactly as a single-pass encode would have done.
+
+    Args:
+        concat_list: ffconcat file listing the chunks in order.
+        src: Original source file.
+        dst: Output file (extension selects the container).
+        info: Probe result for ``src``.
+        codec: Codec the chunks were encoded with (``"hevc"`` needs the ``hvc1`` tag).
+
+    Returns:
+        The argument list.
+
+    """
+    mp4 = dst.suffix.lower() in MP4_SUFFIXES
+    cmd = _ffmpeg_prefix()
+    cmd += ["-f", "concat", "-safe", "0", "-i", str(concat_list), "-i", str(src)]
+    cmd += ["-map", "0:v", "-map", "1:a?", "-map", "1:s?"]
+    if not mp4:
+        cmd += ["-map", "1:t?"]  # Matroska attachments (fonts, cover art)
+    cmd += ["-c", "copy", "-map_metadata", "1", "-map_chapters", "1"]
+    video = info.primary_video
+    if video is not None and video.language:
+        # The video comes from the chunks, so restore its language tag explicitly.
+        cmd += ["-metadata:s:v:0", f"language={video.language}"]
+    if mp4:
+        cmd += ["-movflags", "+faststart"]
+        if codec == "hevc":
+            cmd += ["-tag:v", "hvc1"]  # required for QuickTime/Apple playback
     cmd.append(str(dst))
     return cmd
 

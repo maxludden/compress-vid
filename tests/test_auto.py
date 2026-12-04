@@ -69,6 +69,9 @@ def test_decide_waits_for_interval_and_never_starts_on_first_tick(cfg: AutoConfi
 
 def test_list_episodes_is_reverse_order(cfg: AutoConfig) -> None:
     """Newest season and highest episode number come first."""
+    hidden = cfg.source / "Season 1" / ".01 Episode 1.mp4.resume"
+    hidden.mkdir()
+    (hidden / "chunk0000.mp4").write_bytes(b"x")  # leftover chunk, not an episode
     names = [f"{p.parent.name}/{p.name}" for p in list_episodes(cfg.source)]
     assert names == [
         "Season 2/01 Episode 3.mp4",
@@ -84,16 +87,17 @@ def test_destination_mirrors_tree_and_title_strips_number(cfg: AutoConfig) -> No
     assert episode_title(src) == "Episode 20"
 
 
-def test_ledger_roundtrip_and_failure_cap(tmp_path: Path) -> None:
-    """Finished files are done; failures are retried until the attempt cap."""
+def test_ledger_roundtrip_and_failures_always_retry(tmp_path: Path) -> None:
+    """Finished files are done; failed files are retried however often they fail."""
     path = tmp_path / "ledger.json"
     src = Path("/a/b.mp4")
     ledger = Ledger(path)
     assert not ledger.is_done(src)
-    ledger.record(src, Status.FAILED.value, "boom")
-    assert not ledger.is_done(src)
-    ledger.record(src, Status.FAILED.value, "boom")
-    assert Ledger(path).is_done(src)  # persisted, and capped
+    for _ in range(10):
+        ledger.record(src, Status.FAILED.value, "boom")
+    reloaded = Ledger(path)
+    assert not reloaded.is_done(src)  # persisted, and never given up on
+    assert reloaded.entries[str(src)]["attempts"] == 10
     ledger.record(src, Status.COMPRESSED.value, "ok")
     assert ledger.is_done(src)
     assert ledger.done_count([src, Path("/c.mp4")]) == 1

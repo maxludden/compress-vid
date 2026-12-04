@@ -49,3 +49,38 @@ def test_pix_fmt_follows_chroma() -> None:
 def test_av1_uses_svtav1() -> None:
     cmd = build_command(Path("in.mp4"), Path("o.mp4"), _info(), EncodeSettings("av1", 28, "slow"))
     assert "libsvtav1" in cmd and cmd[cmd.index("-preset") + 1] == "4"
+
+
+def test_chunk_command_seeks_and_counts_frames() -> None:
+    from compress_vid.encode import build_chunk_command
+
+    cmd = build_chunk_command(
+        Path("in.mp4"), Path("c.mp4"), _info(), EncodeSettings(), seek=12.345, frames=240
+    )
+    joined = " ".join(cmd)
+    assert cmd.index("-ss") < cmd.index("-i")  # input seek: fast and frame-exact
+    assert "-ss 12.345000" in joined and "-frames:v 240" in joined
+    assert "-map 0:0" in joined and "-an" in cmd and "hvc1" not in cmd
+
+
+def test_first_chunk_has_no_seek() -> None:
+    from compress_vid.encode import build_chunk_command
+
+    cmd = build_chunk_command(
+        Path("in.mp4"), Path("c.mp4"), _info(), EncodeSettings(), seek=None, frames=None
+    )
+    assert "-ss" not in cmd and "-frames:v" not in cmd
+
+
+def test_mux_command_copies_chunks_and_source_streams() -> None:
+    from compress_vid.encode import build_mux_command
+
+    info = _info(language="jpn")
+    cmd = build_mux_command(Path("l.ffconcat"), Path("in.mp4"), Path("o.mp4"), info, "hevc")
+    joined = " ".join(cmd)
+    assert "-f concat" in joined and "-map 0:v" in joined and "-map 1:a?" in joined
+    assert "-c copy" in joined and "-map_metadata 1" in joined and "-map_chapters 1" in joined
+    assert "-tag:v hvc1" in joined and "+faststart" in joined
+    assert "language=jpn" in joined
+    mkv = build_mux_command(Path("l.ffconcat"), Path("in.mkv"), Path("o.mkv"), info, "av1")
+    assert "1:t?" in mkv and "hvc1" not in mkv

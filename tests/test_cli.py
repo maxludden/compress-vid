@@ -17,6 +17,8 @@ def test_collect_jobs_mirrors_directory_tree(tmp_path: Path) -> None:
     (show / "Season 1").mkdir(parents=True)
     (show / "Season 1" / "e1.mp4").write_bytes(b"x")
     (show / "Season 1" / "e1.partial.mp4").write_bytes(b"x")
+    (show / "Season 1" / ".e1.mp4.resume").mkdir()
+    (show / "Season 1" / ".e1.mp4.resume" / "chunk0000.mp4").write_bytes(b"x")
     (show / "notes.txt").write_text("x")
     jobs = collect_jobs([show], None, replace=False)
     assert jobs == [

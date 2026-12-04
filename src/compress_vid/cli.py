@@ -18,6 +18,7 @@ from compress_vid.plan import SUPPORTED_SUFFIXES
 from compress_vid.probe import ProbeError, ToolNotFoundError, probe
 from compress_vid.progress import CompressionProgress
 from compress_vid.reporter import NullReporter, ProgressReporter
+from compress_vid.resume import is_resume_artifact
 from compress_vid.verify import verify as verify_pair
 
 
@@ -159,7 +160,8 @@ def collect_jobs(paths: list[Path], output: Path | None, replace: bool) -> list[
         replace: Whether files are replaced in place.
 
     Returns:
-        Sorted, de-duplicated job pairs; ``*.partial.*`` leftovers are ignored.
+        Sorted, de-duplicated job pairs; ``*.partial.*`` leftovers and the chunks
+        inside resume folders are ignored.
 
     """
     jobs: dict[Path, Path] = {}
@@ -172,6 +174,7 @@ def collect_jobs(paths: list[Path], output: Path | None, replace: bool) -> list[
                 if f.is_file()
                 and f.suffix.lower() in SUPPORTED_SUFFIXES
                 and ".partial." not in f.name
+                and not is_resume_artifact(f.relative_to(root))
                 and not f.name.startswith("._")
             )
             if output is not None:
@@ -329,6 +332,23 @@ def compress(
             rich_help_panel=_ENCODER,
         ),
     ] = None,
+    chunk_seconds: Annotated[
+        float,
+        typer.Option(
+            min=10.0,
+            help="Encode in chunks of about this many seconds; a cancelled run resumes "
+            "from the last finished chunk.",
+            rich_help_panel=_ENCODER,
+        ),
+    ] = 120.0,
+    fresh: Annotated[
+        bool,
+        typer.Option(
+            "--fresh",
+            help="Ignore saved progress from an interrupted run and start over.",
+            rich_help_panel=_ENCODER,
+        ),
+    ] = False,
     progress: Annotated[
         bool,
         typer.Option(
@@ -362,6 +382,8 @@ def compress(
         sample_seconds=sample_seconds,
         replace=replace,
         dry_run=dry_run,
+        chunk_seconds=chunk_seconds,
+        fresh=fresh,
     )
     jobs = collect_jobs(paths, output, replace)
     if not jobs:
@@ -389,7 +411,9 @@ def compress(
         err_console.print(f"[red]{exc}[/]")
         raise typer.Exit(EXIT_TOOL_ERROR) from exc
     except KeyboardInterrupt:
-        err_console.print("\n[yellow]Interrupted; partial files were removed.[/]")
+        err_console.print(
+            "\n[yellow]Interrupted; progress was saved. Run the same command again to resume.[/]"
+        )
         raise typer.Exit(EXIT_INTERRUPTED) from None
 
     console.print(_summary_table(results))

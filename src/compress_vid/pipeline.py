@@ -1,4 +1,9 @@
-"""Compress one file end to end: probe, plan, find CRF, encode, tag, verify, commit."""
+"""Compress one file end to end: probe, plan, find CRF, encode, tag, verify, commit.
+
+The CRF search and the encode both save their progress (see :mod:`compress_vid.resume`),
+so a run that is cancelled or killed resumes where it stopped the next time the same
+file is compressed with the same settings.
+"""
 
 from __future__ import annotations
 
@@ -15,6 +20,7 @@ from compress_vid.encode import CRF_RANGES, EncodeSettings, encode_file
 from compress_vid.plan import Action, make_plan
 from compress_vid.probe import probe
 from compress_vid.quality import (
+    QualityScore,
     expected_probes,
     make_evaluator,
     sample_windows,
@@ -22,6 +28,16 @@ from compress_vid.quality import (
     search_crf,
 )
 from compress_vid.reporter import NullReporter, ProgressReporter, Stage
+from compress_vid.resume import (
+    ChunkMismatchError,
+    ResumeState,
+    discard,
+    encode_chunks,
+    fingerprint,
+    plan_chunks,
+    read_video_packets,
+    resume_dir,
+)
 from compress_vid.tags import copy_tags
 from compress_vid.verify import CHECK_NAMES, verify
 
@@ -54,6 +70,9 @@ class Options:
         min_bitrate_kbps: Files with video at or below this bitrate are skipped.
         replace: Replace the original in place (it is moved to the Trash, never deleted).
         dry_run: Only report what would happen.
+        chunk_seconds: Length of the independently encoded chunks; a cancelled encode
+            loses at most the chunk in progress.
+        fresh: Discard saved progress from an earlier, interrupted run.
 
     """
 
@@ -69,6 +88,21 @@ class Options:
     min_bitrate_kbps: int = 400
     replace: bool = False
     dry_run: bool = False
+    chunk_seconds: float = 120.0
+    fresh: bool = False
+
+    def resume_settings(self) -> dict[str, object]:
+        """The options saved progress depends on (part of the resume fingerprint)."""
+        return {
+            "codec": self.codec,
+            "preset": self.preset,
+            "crf": self.crf,
+            "target_vmaf": self.target_vmaf,
+            "vmaf_margin": self.vmaf_margin,
+            "sample_clips": self.sample_clips,
+            "sample_seconds": self.sample_seconds,
+            "chunk_seconds": self.chunk_seconds,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,8 +169,12 @@ def compress_file(
 
     Returns:
         A :class:`Result` describing what happened. Errors are captured as
-        ``Status.FAILED`` rather than raised; ``KeyboardInterrupt`` propagates after
-        cleanup.
+        ``Status.FAILED`` rather than raised; ``KeyboardInterrupt`` and ``SystemExit``
+        propagate after cleanup.
+
+    Saved progress is kept when the run is interrupted (``KeyboardInterrupt``,
+    ``SystemExit``) or hits an unexpected error, so the next run resumes; once the
+    file reaches a final verdict it is deleted.
 
     """
     options = options or Options()
@@ -144,11 +182,16 @@ def compress_file(
     size = src.stat().st_size
     reporter.start_file(src.name, size)
     partial = partial_path(dst)
+    progress_dir = resume_dir(dst)
+    if options.fresh:
+        discard(progress_dir)
     try:
         result = _compress(src, dst, partial, options, reporter, size)
     except Exception as exc:  # noqa: BLE001 - one bad file must not stop a batch
         logger.opt(exception=True).debug("failed: {}", src)
         result = Result(src, None, Status.FAILED, str(exc), size)
+    else:
+        discard(progress_dir)  # a final verdict was reached; nothing left to resume
     finally:
         partial.unlink(missing_ok=True)
     logger.info("{}: {} - {}", src.name, result.status.value, result.summary())
@@ -179,20 +222,29 @@ def _compress(
 
     default_crf, lo, hi = CRF_RANGES[options.codec]
     settings = EncodeSettings(options.codec, options.crf or default_crf, options.preset)
-    vmaf: float | None = None
+    state = ResumeState.load(resume_dir(dst), fingerprint(src, options.resume_settings()))
+    vmaf: float | None = state.vmaf
 
-    if options.crf is None:
+    if state.crf is not None:
+        settings = settings.with_crf(state.crf)  # chosen by an earlier, interrupted run
+    elif options.crf is None:
         windows = sample_windows(info.duration, options.sample_clips, options.sample_seconds)
         reporter.start_stage(Stage.SEARCH, expected_probes(lo, hi))
         with scratch_dir() as tmp:
-            evaluate = make_evaluator(src, info, settings, windows, Path(tmp), options.vmaf_threads)
+            measure = make_evaluator(src, info, settings, windows, Path(tmp), options.vmaf_threads)
+
+            def evaluate(crf: int) -> QualityScore:
+                """Score ``crf``, reusing and saving results across runs."""
+                if crf not in state.scores:
+                    state.record_score(crf, measure(crf))
+                return state.scores[crf]
+
             done = 0
 
-            def on_probe(crf: int, score: object) -> None:
+            def on_probe(crf: int, score: QualityScore) -> None:
                 nonlocal done
                 done += 1
-                mean = getattr(score, "mean", 0.0)
-                reporter.advance_stage(done, f"CRF {crf} → VMAF {mean:.1f}")
+                reporter.advance_stage(done, f"CRF {crf} → VMAF {score.mean:.1f}")
 
             found = search_crf(evaluate, lo, hi, options.target_vmaf, options.vmaf_margin, on_probe)
         reporter.finish_stage()
@@ -206,10 +258,37 @@ def _compress(
             )
         settings = settings.with_crf(found.crf)
         vmaf = found.score.mean
+        state.crf, state.vmaf = found.crf, vmaf
+        state.save()
 
     reporter.start_stage(Stage.ENCODE, 1.0)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    encode_file(src, partial, info, settings, lambda f, d: reporter.advance_stage(f, d))
+    if len(info.video_streams) == 1:
+        if state.chunks is None:
+            video = info.primary_video
+            assert video is not None
+            packets = read_video_packets(src, video.index)
+            state.chunks = plan_chunks(
+                packets[0] if packets else None,
+                packets[1] if packets else 0.0,
+                info.duration,
+                options.chunk_seconds,
+            )
+            state.save()
+        try:
+            encode_chunks(src, partial, info, settings, state, reporter.advance_stage)
+        except ChunkMismatchError as exc:
+            # The source can't be split frame-exactly; a single pass still succeeds,
+            # so retries make progress instead of failing on the same chunk forever.
+            logger.warning("{}: {}; encoding in a single pass instead", src.name, exc)
+            for leftover in state.directory.glob("chunk*"):
+                leftover.unlink()
+            state.chunks = None
+            state.save()
+            encode_file(src, partial, info, settings, reporter.advance_stage)
+    else:
+        # Several real video streams can't be chunked; encode in one (unresumable) pass.
+        encode_file(src, partial, info, settings, reporter.advance_stage)
     reporter.finish_stage()
 
     reporter.start_stage(Stage.TAGS, 1)

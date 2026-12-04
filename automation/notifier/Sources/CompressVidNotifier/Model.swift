@@ -53,7 +53,8 @@ struct Options {
 /// leader), so the encode, the VMAF jobs and the runner itself all freeze together.
 /// Because a stopped runner cannot update the file, elapsed time is frozen here.
 /// Cancel continues the group and sends `SIGTERM`, which the runner turns into a clean
-/// shutdown (partial files removed), and snoozes automatic restarts.
+/// shutdown (finished chunks are kept so the next run resumes), and snoozes automatic
+/// restarts.
 @MainActor
 final class RunModel: ObservableObject {
     @Published private(set) var snap = RunSnapshot()

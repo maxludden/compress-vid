@@ -89,3 +89,41 @@ def test_altered_audio_fails(sample_mp4: Path, tmp_path: Path) -> None:
         check=True,
     )
     assert "audio" in {c.name for c in verify(sample_mp4, dst).failures}
+
+
+@requires_ffmpeg
+def test_missing_frames_fail(sample_mp4: Path, tmp_path: Path) -> None:
+    """Dropping a few frames stays within the duration tolerance but is caught."""
+    dst = tmp_path / "short.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            str(sample_mp4),
+            "-map",
+            "0:V",
+            "-map",
+            "0:a",
+            "-map",
+            "0:s",
+            "-c:v",
+            "libx264",
+            "-frames:v",
+            "90",
+            "-c:a",
+            "copy",
+            "-c:s",
+            "copy",
+            "-map_metadata",
+            "0",
+            "-map_chapters",
+            "0",
+            str(dst),
+        ],
+        check=True,
+    )
+    failed = [c.name for c in verify(sample_mp4, dst).failures]
+    assert "frames" in failed

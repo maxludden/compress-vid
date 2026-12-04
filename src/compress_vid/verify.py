@@ -2,7 +2,7 @@
 
 A compressed file is only accepted if everything that must stay identical really
 did: same audio/subtitle streams with bit-exact payloads, same chapters, same
-tags and artwork, and a clean full decode.
+tags and artwork, the same number of video frames, and a clean full decode.
 """
 
 from __future__ import annotations
@@ -70,6 +70,32 @@ def _stream_md5(path: Path, specifier: str) -> str:
     return proc.stdout.strip() or f"error: {proc.stderr.strip()}"
 
 
+def video_frames(path: Path) -> int:
+    """Number of packets (frames) in the first real video stream, read without decoding."""
+    proc = subprocess.run(
+        [
+            find_tool("ffprobe"),
+            "-v",
+            "error",
+            "-select_streams",
+            "V:0",
+            "-count_packets",
+            "-show_entries",
+            "stream=nb_read_packets",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    try:
+        return int(proc.stdout.strip().split(",")[0])
+    except ValueError:
+        return -1
+
+
 def _decode_errors(path: Path) -> str:
     """Fully decode the video stream and return any decoder error output."""
     proc = subprocess.run(
@@ -94,7 +120,16 @@ def _decode_errors(path: Path) -> str:
 
 
 #: Names of the checks, in order; used to size progress displays.
-CHECK_NAMES = ("streams", "duration", "chapters", "tags", "audio", "subtitles", "decode")
+CHECK_NAMES = (
+    "streams",
+    "duration",
+    "frames",
+    "chapters",
+    "tags",
+    "audio",
+    "subtitles",
+    "decode",
+)
 
 
 def verify(
@@ -142,6 +177,9 @@ def verify(
     )
     drift = abs(a.duration - b.duration)
     add("duration", drift <= DURATION_TOLERANCE, f"duration differs by {drift:.2f}s")
+    # Exact frame parity proves chunked encodes were joined without gaps or overlaps.
+    frames_a, frames_b = video_frames(original), video_frames(output)
+    add("frames", frames_a == frames_b, f"{frames_b} video frames, original has {frames_a}")
     add("chapters", a.chapters == b.chapters, "chapter list differs")
     tags_a, tags_b = read_tags(original, a), read_tags(output, b)
     changed = sorted(k for k in tags_a.keys() | tags_b.keys() if tags_a.get(k) != tags_b.get(k))
