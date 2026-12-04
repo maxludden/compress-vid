@@ -49,7 +49,7 @@ STAGE_WEIGHTS: dict[Stage, float] = {
 }
 _STAGE_ORDER = list(STAGE_WEIGHTS)
 #: A file that failed this many times is no longer retried automatically.
-MAX_ATTEMPTS = 2
+MAX_ATTEMPTS = 5
 
 
 @dataclass(frozen=True, slots=True)
