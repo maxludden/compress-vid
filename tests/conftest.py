@@ -10,6 +10,7 @@ import pytest
 from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
 
 from compress_vid.lock import LOCK_ENV
+from compress_vid.reinstall import MARKER_ENV
 from compress_vid.reporter import Stage
 
 
@@ -17,6 +18,8 @@ from compress_vid.reporter import Stage
 def isolated_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Point the compression lock at a temp file so tests never touch the real one."""
     monkeypatch.setenv(LOCK_ENV, str(tmp_path / "compress.lock"))
+    # Never let a test consume (or be prompted by) the real reinstall marker.
+    monkeypatch.setenv(MARKER_ENV, str(tmp_path / "reinstall_prompt_pending"))
 
 
 def _have_encoders() -> bool:

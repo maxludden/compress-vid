@@ -19,6 +19,7 @@ from compress_vid.pipeline import Options, Result, Status, compress_file
 from compress_vid.plan import SUPPORTED_SUFFIXES
 from compress_vid.probe import ProbeError, ToolNotFoundError, probe
 from compress_vid.progress import CompressionProgress
+from compress_vid.reinstall import maybe_offer_reinstall
 from compress_vid.reporter import NullReporter, ProgressReporter
 from compress_vid.resume import is_resume_artifact
 from compress_vid.verify import verify as verify_pair
@@ -141,6 +142,8 @@ def main_callback(
     """Shrink videos with no perceptible quality loss."""
     ctx.obj = {"verbose": verbose}
     configure_logging("DEBUG" if verbose else "INFO")
+    if not ctx.resilient_parsing:
+        maybe_offer_reinstall(confirm=lambda q: typer.confirm(q, default=False), echo=console.print)
 
 
 def _mb(n: int) -> str:

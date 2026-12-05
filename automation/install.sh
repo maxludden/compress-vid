@@ -9,10 +9,16 @@ app_dir="$HOME/Library/Application Support/compress-vid-auto"
 project="$(cd "$(dirname "$0")/.." && pwd)"
 domain="gui/$(id -u)"
 
+marker="$app_dir/reinstall_prompt_pending"
+
 launchctl bootout "$domain/$label" 2>/dev/null || true
 if [[ "${1:-}" == "uninstall" ]]; then
-    rm -f "$plist"; echo "removed $label"; exit 0
+    rm -f "$plist"
+    # The next manual `compress-vid` run offers (once) to reinstall.
+    mkdir -p "$app_dir" && touch "$marker"
+    echo "removed $label"; exit 0
 fi
+rm -f "$marker"
 
 (cd "$project" && uv sync -q)
 "$project/automation/build-notifier.sh" "$app_dir" >/dev/null
